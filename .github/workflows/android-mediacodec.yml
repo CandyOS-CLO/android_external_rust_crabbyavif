@@ -21,7 +21,9 @@ jobs:
       fail-fast: false
 
     steps:
-    - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
 
     # This is needed for faster emulators. See:
     # https://github.com/ReactiveCircus/android-emulator-runner?tab=readme-ov-file#running-hardware-accelerated-emulators-on-linux-runners
@@ -32,25 +34,26 @@ jobs:
         sudo udevadm trigger --name-match=kvm
 
     - name: Download and Setup the Android NDK
-      uses: nttld/setup-ndk@afb4c9964b521afb97c864b7d40b11e6911bd410 # v1.5.0
+      uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
       id: setup-ndk
       with:
         ndk-version: r25c
         add-to-path: false
 
-    - uses: actions-rs/toolchain@16499b5e05bf2e26879000db0c1d13f7e13fa3af # v1.0.7
-      with:
-        toolchain: stable
-        target: x86_64-linux-android
-        default: true
+    - name: Configure the Rust toolchain and target using rustup
+      run: rustup toolchain install stable --target x86_64-linux-android
 
     - name: Build libyuv for Android
       working-directory: ./sys/libyuv-sys
-      run: ./libyuv_android.sh ${{ steps.setup-ndk.outputs.ndk-path }}
+      run: ./libyuv_android.sh ${STEPS_SETUP_NDK_OUTPUTS_NDK_PATH}
+      env:
+        STEPS_SETUP_NDK_OUTPUTS_NDK_PATH: ${{ steps.setup-ndk.outputs.ndk-path }}
 
     - name: Build googletest for Android
       working-directory: ./external
-      run: ./googletest_android.sh ${{ steps.setup-ndk.outputs.ndk-path }}
+      run: ./googletest_android.sh ${STEPS_SETUP_NDK_OUTPUTS_NDK_PATH}
+      env:
+        STEPS_SETUP_NDK_OUTPUTS_NDK_PATH: ${{ steps.setup-ndk.outputs.ndk-path }}
 
     - name: Install cargo dinghy
       run: cargo install cargo-dinghy --force
@@ -59,7 +62,7 @@ jobs:
       run: cargo install cargo-ndk --force
 
     - name: Run the tests on an emulator
-      uses: reactivecircus/android-emulator-runner@1dcd0090116d15e7c562f8db72807de5e036a4ed # v2.34.0
+      uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
       with:
         script: |
           # Run the rust tests.
@@ -71,14 +74,16 @@ jobs:
 
           # Build the tests with C API enabled.
           cmake -DCMAKE_TOOLCHAIN_FILE=${{ steps.setup-ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake -DANDROID_NDK=${{ steps.setup-ndk.outputs.ndk-path }} -DANDROID_ABI=x86_64 -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static -S c_api_tests -B c_build_android
-          make -C c_build_android decoder_tests
+          make -C c_build_android decoder_tests sk_crabby_avif_codec_tests
 
-          # Push the test binary on to the emulator.
+          # Push the test binaries on to the emulator.
           adb push c_build_android/decoder_tests /data/local/tmp
+          adb push c_build_android/sk_crabby_avif_codec_tests /data/local/tmp
 
-          # Run the test (the test data has already been copied by dinghy when
+          # Run the tests (the test data has already been copied by dinghy when
           # running the rust tests).
           adb shell /data/local/tmp/decoder_tests /data/local/tmp/dinghy/crabby-avif/tests/data/
+          adb shell /data/local/tmp/sk_crabby_avif_codec_tests /data/local/tmp/dinghy/crabby-avif/tests/data/
 
         api-level: 34
         force-avd-creation: false

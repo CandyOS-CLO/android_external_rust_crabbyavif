@@ -205,6 +205,30 @@ fn animated_image_with_depth_and_metadata_source_set_to_primary_item() {
     assert!(decoder.next_image().is_err());
 }
 
+#[test]
+fn animated_image_seeking() {
+    let mut decoder = get_decoder("anim.avif");
+    let res = decoder.parse();
+    assert!(res.is_ok());
+    assert_eq!(decoder.compression_format(), CompressionFormat::Avif);
+    let image = decoder.image().expect("image was none");
+    assert!(!image.alpha_present);
+    assert!(image.image_sequence_track_present);
+    assert_eq!(decoder.image_count(), 150);
+    assert_eq!(decoder.repetition_count(), RepetitionCount::Infinite);
+    if !HAS_DECODER {
+        return;
+    }
+    assert!(decoder.nth_image(150).is_err());
+
+    assert!(decoder.next_image().is_ok());
+    assert!(decoder.next_image().is_ok());
+
+    assert!(decoder.nth_image(0).is_ok());
+    let res = decoder.nth_image(1);
+    assert!(res.is_ok());
+}
+
 // From avifkeyframetest.cc
 #[test]
 fn keyframes() {
@@ -565,7 +589,7 @@ fn gainmap_oriented() {
         ("gainmap_oriented.avif", 34),
         ("color_grid_gainmap_different_grid.avif", 600)
     ],
-    [ImageContentType::ColorAndAlpha, ImageContentType::GainMap, ImageContentType::All]
+    [ImageContentType::Color, ImageContentType::ColorAndAlpha, ImageContentType::GainMap, ImageContentType::ColorAndGainMap, ImageContentType::All]
 )]
 fn decoded_row_count(
     filename_and_row_count: (&str, u32),
@@ -1053,9 +1077,11 @@ fn progressive_partial_data() -> AvifResult<()> {
     Ok(())
 }
 
-#[test]
-fn nth_image() {
+#[allow(clippy::zero_prefixed_literal)]
+#[test_matrix(1u32..=2)]
+fn nth_image(max_threads: u32) {
     let mut decoder = get_decoder("colors-animated-8bpc.avif");
+    decoder.settings.max_threads = max_threads;
     let res = decoder.parse();
     assert!(res.is_ok());
     assert_eq!(decoder.compression_format(), CompressionFormat::Avif);
@@ -1068,6 +1094,8 @@ fn nth_image() {
     assert!(decoder.next_image().is_err());
     assert!(decoder.nth_image(1).is_ok());
     assert!(decoder.nth_image(4).is_ok());
+    assert!(decoder.nth_image(1).is_ok());
+    assert!(decoder.nth_image(2).is_ok());
     assert!(decoder.nth_image(50).is_err());
 }
 
@@ -1163,7 +1191,7 @@ fn white_2x2() -> AvifResult<()> {
 fn white_2x2_mdat_size0() -> AvifResult<()> {
     // Edit the file to simulate an 'mdat' box with size 0 (meaning it ends at EOF).
     let mut file_bytes = std::fs::read(get_test_file("white_2x2.avif")).unwrap();
-    let mdat = [b'm', b'd', b'a', b't'];
+    let mdat = *b"mdat";
     let mdat_size_pos = file_bytes.windows(4).position(|w| w == mdat).unwrap() - 4;
     file_bytes[mdat_size_pos + 3] = b'\0';
 
@@ -1178,7 +1206,7 @@ fn white_2x2_mdat_size0() -> AvifResult<()> {
 fn white_2x2_meta_size0() -> AvifResult<()> {
     // Edit the file to simulate a 'meta' box with size 0 (invalid).
     let mut file_bytes = std::fs::read(get_test_file("white_2x2.avif")).unwrap();
-    let meta = [b'm', b'e', b't', b'a'];
+    let meta = *b"meta";
     let meta_size_pos = file_bytes.windows(4).position(|w| w == meta).unwrap() - 4;
     file_bytes[meta_size_pos + 3] = b'\0';
 
@@ -1226,6 +1254,41 @@ fn white_2x2_unknown_top_level_box_size0() -> AvifResult<()> {
     decoder.set_io_vec(file_bytes);
     assert!(decoder.parse().is_err());
     Ok(())
+}
+
+#[test]
+fn grpl_group_with_grouping_type_specific_data() {
+    // The 'pymd' EntityToGroupBox of this file carries the grouping type specific fields defined
+    // in Section 6.9.2 of ISO/IEC 23008-12 after the entity_id array. Section 8.15.3.2 of
+    // ISO/IEC 14496-12 allows that, so the file has to parse.
+    let mut decoder = get_decoder("pyramid_pymd.avif");
+    assert_eq!(decoder.parse(), Ok(()));
+}
+
+// The 'iref' box of color_grid_alpha_nogrid.avif holds three children: a 16 byte 'dimg' box
+// followed by two 'auxl' boxes. color_grid_alpha_no_grid() above is the control that the
+// unmodified file parses.
+#[test_case(15; "one_byte_too_small")]
+#[test_case(17; "one_byte_too_large")]
+fn iref_child_box_size_mismatch(declared_size: u8) {
+    let mut file_bytes = std::fs::read(get_test_file("color_grid_alpha_nogrid.avif")).unwrap();
+    let iref = *b"iref";
+    let iref_pos = file_bytes.windows(4).position(|w| w == iref).unwrap();
+    // 4 bytes of box type, then 4 bytes of version and flags, then the first child box header.
+    let child_size_pos = iref_pos + 8;
+    assert_eq!(
+        file_bytes[child_size_pos..child_size_pos + 8],
+        *b"\0\0\0\x10dimg"
+    );
+    file_bytes[child_size_pos + 3] = declared_size;
+
+    let mut decoder = decoder::Decoder::default();
+    decoder.set_io_vec(file_bytes);
+    // Without the box size bound, the first child is parsed as if its size field still said 16.
+    assert!(matches!(
+        decoder.parse(),
+        Err(AvifError::BmffParseFailed(_))
+    ));
 }
 
 #[test]
@@ -1302,6 +1365,7 @@ fn heic_peek() {
 #[test_case("heic/blue_alpha.heic", 320, 240)]
 #[test_case("heic/blue_gh_issue_692.heic", 320, 240)]
 #[test_case("heic/blue_grid_alpha.heic", 320, 240)]
+#[test_case("heic/b_506659035_hvcc_nal_zero_length.heic", 16, 16)]
 #[test_case("heic/nokiatech/autumn_1440x960.heic", 1440, 960)]
 #[test_case("heic/nokiatech/bothie_1440x960.heic", 1440, 960)]
 #[test_case("heic/nokiatech/cheers_1440x960.heic", 1440, 960)]
@@ -1330,7 +1394,8 @@ fn heic(filename: &str, expected_width: u32, expected_height: u32) {
         assert_eq!(image.width, expected_width);
         assert_eq!(image.height, expected_height);
         assert_eq!(decoder.compression_format(), CompressionFormat::Heic);
-        if cfg!(feature = "android_mediacodec") {
+        if cfg!(feature = "android_mediacodec") && image.yuv_format == PixelFormat::Yuv420 {
+            // Ensure that decoding succeeds if Android MediaCodec can decode it.
             assert!(decoder.next_image().is_ok());
         }
     } else {
@@ -1618,4 +1683,90 @@ fn sato_disabled() {
     let res = decoder.next_image();
     assert_eq!(res, Ok(()));
     assert_eq!(decoder.image().unwrap().depth, 8);
+}
+
+#[test]
+fn b_497926602() -> AvifResult<()> {
+    // The file has two cells with the mdat payloads (offset, size) at (424, 36) and (460, 35).
+    let data =
+        std::fs::read(get_test_file("grid_cell0_444_cell1_420.avif")).expect("Unable to read file");
+    let len = data.len();
+    // Make only the first cell available.
+    let available_size_rc = Rc::new(RefCell::new(460));
+    let mut decoder = decoder::Decoder::default();
+    decoder.settings.allow_incremental = true;
+    let io = Box::new(CustomIO {
+        available_size_rc: available_size_rc.clone(),
+        data,
+    });
+    decoder.set_io(io);
+    assert!(decoder.parse().is_ok());
+    // Incremental decoding is not supported on Android.
+    if !HAS_NON_ANDROID_DECODER {
+        return Ok(());
+    }
+    // Decode the first cell.
+    assert!(matches!(decoder.next_image(), Err(AvifError::WaitingOnIo)));
+    // Make the second cell available.
+    *available_size_rc.borrow_mut() = len;
+    // Now, trying to decode should fail with an error other than WaitingOnIo since the cells have
+    // different YUV formats.
+    let res = decoder.next_image();
+    assert!(res.is_err());
+    assert!(!matches!(res, Err(AvifError::WaitingOnIo)));
+    Ok(())
+}
+
+#[test_case("white_iden_chain_with_imir.avif", false, false)]
+#[test_case("white_iden_chain_with_imir_primary.avif", false, true)]
+#[test_case("white_iden_irot.avif", true, false)]
+fn identity_derivation(filename: &str, has_irot: bool, has_imir: bool) -> AvifResult<()> {
+    let mut decoder = get_decoder(filename);
+    assert!(decoder.parse().is_ok());
+    let image = decoder.image().expect("image was none");
+    assert_eq!(image.irot_angle.is_some(), has_irot);
+    assert_eq!(image.imir_axis.is_some(), has_imir);
+    assert!(image.clap.is_none());
+    if !HAS_DECODER {
+        return Ok(());
+    }
+    assert!(decoder.next_image().is_ok());
+    Ok(())
+}
+
+#[test_case("white_iden_cycle.avif")]
+#[test_case("white_iden_self.avif")]
+fn identity_derivation_invalid(filename: &str) -> AvifResult<()> {
+    let mut decoder = get_decoder(filename);
+    assert!(decoder.parse().is_err());
+    Ok(())
+}
+
+#[test_case(
+    "white_2x2_multiple_iloc_entries_for_same_item.avif",
+    decoder::StrictnessFlag::MultipleIlocEntriesForSameItemDisallowed
+)]
+#[test_case("white_2x2_invalid_exif.avif", decoder::StrictnessFlag::ExifValid)]
+#[test_case(
+    "heic/blue_hevc_brand_without_moov.heic",
+    decoder::StrictnessFlag::HevcBrandRequiresMoov
+)]
+fn strictness(filename: &str, strictness_flag: decoder::StrictnessFlag) {
+    if filename.contains("heic") && !cfg!(feature = "heic") {
+        return;
+    }
+    let mut decoder = get_decoder(filename);
+    // By default, non-strict files are refused.
+    assert!(matches!(
+        decoder.settings.strictness,
+        decoder::Strictness::All
+    ));
+    assert!(decoder.parse().is_err());
+    // Allow this kind of file specifically.
+    decoder.settings.strictness = decoder::Strictness::SpecificExclude(vec![strictness_flag]);
+    assert!(decoder.parse().is_ok());
+    if !HAS_DECODER || decoder.compression_format() == CompressionFormat::Heic {
+        return;
+    }
+    assert!(decoder.next_image().is_ok());
 }

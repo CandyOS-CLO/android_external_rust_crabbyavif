@@ -32,6 +32,9 @@ use crate::codecs::avm::Avm;
 #[cfg(feature = "jpegxl")]
 use crate::codecs::libjxl::Libjxl;
 
+#[cfg(feature = "satofloat")]
+use crate::internal_utils::sampletransform::*;
+
 use crate::codecs::DecoderConfig;
 use crate::gainmap::*;
 use crate::image::*;
@@ -71,7 +74,7 @@ pub type GenericIO = Box<dyn IO>;
 pub(crate) type Codec = Box<dyn crate::codecs::Decoder>;
 
 impl CodecChoice {
-    fn get_decoder_codec(&self, compression_format: CompressionFormat) -> Option<Codec> {
+    pub(crate) fn get_decoder_codec(&self, compression_format: CompressionFormat) -> Option<Codec> {
         match compression_format {
             CompressionFormat::Avif => {
                 if matches!(self, CodecChoice::Aom) {
@@ -123,24 +126,28 @@ pub const DEFAULT_IMAGE_COUNT_LIMIT: u32 = 12 * 3600 * 60;
 #[derive(Debug, PartialEq)]
 pub enum ImageContentType {
     None,
+    Color,
     ColorAndAlpha,
     GainMap,
+    ColorAndGainMap,
     All,
 }
 
 impl ImageContentType {
-    pub(crate) fn decoding_items(&self) -> Vec<DecodingItem> {
-        let categories = match self {
-            Self::None => vec![],
-            Self::ColorAndAlpha => vec![Category::Color, Category::Alpha],
-            Self::GainMap => vec![Category::Gainmap],
-            Self::All => Category::ALL.to_vec(),
+    pub(crate) fn decoding_items(&self) -> impl Iterator<Item = DecodingItem> {
+        let categories: &[Category] = match self {
+            Self::None => &[],
+            Self::Color => &[Category::Color],
+            Self::ColorAndAlpha => &[Category::Color, Category::Alpha],
+            Self::GainMap => &[Category::Gainmap],
+            Self::ColorAndGainMap => &[Category::Color, Category::Gainmap],
+            Self::All => &Category::ALL,
         };
-        DecodingItem::all_for_categories(&categories)
+        DecodingItem::all_for_categories(categories)
     }
 
     pub(crate) fn gainmap(&self) -> bool {
-        matches!(self, Self::GainMap | Self::All)
+        matches!(self, Self::GainMap | Self::ColorAndGainMap | Self::All)
     }
 }
 
@@ -208,11 +215,14 @@ impl Extent {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum StrictnessFlag {
     PixiRequired,
     ClapValid,
     AlphaIspeRequired,
+    MultipleIlocEntriesForSameItemDisallowed,
+    ExifValid, // Fail if the exif payload is invalid.
+    HevcBrandRequiresMoov,
 }
 
 #[derive(Debug, Default)]
@@ -225,30 +235,33 @@ pub enum Strictness {
 }
 
 impl Strictness {
-    pub(crate) fn pixi_required(&self) -> bool {
+    fn contains(&self, flag: StrictnessFlag) -> bool {
         match self {
             Strictness::All => true,
-            Strictness::SpecificInclude(flags) => flags
-                .iter()
-                .any(|x| matches!(x, StrictnessFlag::PixiRequired)),
-            Strictness::SpecificExclude(flags) => !flags
-                .iter()
-                .any(|x| matches!(x, StrictnessFlag::PixiRequired)),
+            Strictness::SpecificInclude(flags) => flags.contains(&flag),
+            Strictness::SpecificExclude(flags) => !flags.contains(&flag),
             _ => false,
         }
     }
 
+    pub(crate) fn pixi_required(&self) -> bool {
+        self.contains(StrictnessFlag::PixiRequired)
+    }
+
     pub(crate) fn alpha_ispe_required(&self) -> bool {
-        match self {
-            Strictness::All => true,
-            Strictness::SpecificInclude(flags) => flags
-                .iter()
-                .any(|x| matches!(x, StrictnessFlag::AlphaIspeRequired)),
-            Strictness::SpecificExclude(flags) => !flags
-                .iter()
-                .any(|x| matches!(x, StrictnessFlag::AlphaIspeRequired)),
-            _ => false,
-        }
+        self.contains(StrictnessFlag::AlphaIspeRequired)
+    }
+
+    pub(crate) fn exif_valid(&self) -> bool {
+        self.contains(StrictnessFlag::ExifValid)
+    }
+
+    fn multiple_iloc_entries_for_same_item_disallowed(&self) -> bool {
+        self.contains(StrictnessFlag::MultipleIlocEntriesForSameItemDisallowed)
+    }
+
+    pub(crate) fn hevc_brand_requires_moov(&self) -> bool {
+        self.contains(StrictnessFlag::HevcBrandRequiresMoov)
     }
 }
 
@@ -286,7 +299,7 @@ pub struct DecodingItem {
 
 impl DecodingItem {
     const COUNT: usize = 3 + Self::MAX_EXTRA_INPUTS * 2;
-    // Max supported number of inputs for derived image items.
+    // Max supported number of inputs for derived image items, primary item inclusive.
     const MAX_EXTRA_INPUTS: usize = 3;
     const ALL: [DecodingItem; Self::COUNT] = [
         Self::COLOR,
@@ -322,12 +335,10 @@ impl DecodingItem {
         }
     }
 
-    fn all_for_categories(categories: &[Category]) -> Vec<DecodingItem> {
+    fn all_for_categories(categories: &'static [Category]) -> impl Iterator<Item = DecodingItem> {
         Self::ALL
-            .iter()
+            .into_iter()
             .filter(|x| categories.contains(&x.category))
-            .cloned()
-            .collect()
     }
 
     fn usize(self) -> usize {
@@ -693,10 +704,19 @@ impl Decoder {
         if !settings.ignore_exif {
             if let Some(exif) = items.iter_mut().rfind(|x| x.1.is_exif(color_item_index)) {
                 let mut stream = exif.1.stream(io)?;
-                exif::parse(&mut stream)?;
-                image
-                    .exif
-                    .extend_from_slice(stream.get_slice(stream.bytes_left()?)?);
+                match exif::parse(&mut stream) {
+                    Ok(()) => {
+                        image
+                            .exif
+                            .try_extend_from_slice(stream.get_slice(stream.bytes_left()?)?)?;
+                    }
+                    Err(AvifError::InvalidExifPayload) => {
+                        if settings.strictness.exif_valid() {
+                            return Err(AvifError::InvalidExifPayload);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
         if !settings.ignore_xmp {
@@ -704,7 +724,7 @@ impl Decoder {
                 let mut stream = xmp.1.stream(io)?;
                 image
                     .xmp
-                    .extend_from_slice(stream.get_slice(stream.bytes_left()?)?);
+                    .try_extend_from_slice(stream.get_slice(stream.bytes_left()?)?)?;
             }
         }
         Ok(())
@@ -818,7 +838,7 @@ impl Decoder {
             return Ok(());
         }
 
-        let mut source_item_ids: Vec<u32> = vec![];
+        let mut source_item_ids: Vec<u32> = Vec::new();
         let mut first_codec_config: Option<CodecConfiguration> = None;
         let mut first_icc: Option<Vec<u8>> = None;
         let mut first_nclx: Option<Nclx> = None;
@@ -921,6 +941,13 @@ impl Decoder {
             if !source_items.iter().all(|item| item.is_image_codec_item()) {
                 return AvifError::invalid_image_grid("invalid overlay items");
             }
+        } else if item.is_identity_item() {
+            if source_items.len() != 1 {
+                return AvifError::bmff_parse_failed(format!(
+                    "invalid dimg items found for iden (expected 1 found {})",
+                    source_items.len()
+                ));
+            }
         } else if item.is_tone_mapped_item() {
             if source_items.len() != 2 {
                 return AvifError::invalid_tone_mapped_image("expected tmap to have 2 dimg items");
@@ -964,9 +991,10 @@ impl Decoder {
             .grpl
             .iter()
             .find(|g| g.grouping_type == "altr" && g.entity_ids.contains(&item_id));
-        let item_ids = match altr_group {
+        let single_item_id = [item_id];
+        let item_ids: &[u32] = match altr_group {
             Some(altr_group) => &altr_group.entity_ids,
-            None => &vec![item_id],
+            None => &single_item_id,
         };
         for item_id in item_ids {
             if let Some(item) = self.items.get(item_id) {
@@ -1029,7 +1057,7 @@ impl Decoder {
 
         if self.parse_state == ParseState::None {
             self.reset();
-            let avif_boxes = mp4box::parse(self.io.unwrap_mut())?;
+            let avif_boxes = mp4box::parse(self.io.unwrap_mut(), &self.settings.strictness)?;
             self.tracks = avif_boxes.tracks;
             if !self.tracks.is_empty() {
                 self.image.image_sequence_track_present = true;
@@ -1044,7 +1072,12 @@ impl Decoder {
                     }
                 }
             }
-            self.items = construct_items(&avif_boxes.meta)?;
+            self.items = construct_items(
+                &avif_boxes.meta,
+                self.settings
+                    .strictness
+                    .multiple_iloc_entries_for_same_item_disallowed(),
+            )?;
             if avif_boxes.ftyp.has_tmap() && !self.items.values().any(|x| x.item_type == "tmap") {
                 return AvifError::bmff_parse_failed("tmap was required but not found");
             }
@@ -1084,7 +1117,12 @@ impl Decoder {
                     .find(|x| x.is_color())
                     .ok_or(AvifError::NoContent)?;
                 if let Some(meta) = &color_track.meta {
-                    let mut color_track_items = construct_items(meta)?;
+                    let mut color_track_items = construct_items(
+                        meta,
+                        self.settings
+                            .strictness
+                            .multiple_iloc_entries_for_same_item_disallowed(),
+                    )?;
                     Self::search_exif_or_xmp_metadata(
                         &mut color_track_items,
                         None,
@@ -1165,12 +1203,25 @@ impl Decoder {
                 let mut item_ids: [u32; DecodingItem::COUNT] = [0; DecodingItem::COUNT];
 
                 // Mandatory color item (primary item).
-                let primary_item_id = self.find_and_parse_item(
+                let mut primary_item_id = self.find_and_parse_item(
                     avif_boxes.meta.primary_item_id,
                     DecodingItem::COLOR,
                     &avif_boxes.ftyp,
                     &avif_boxes.meta,
                 )?;
+                loop {
+                    let primary_item = self.items.get(&primary_item_id).unwrap();
+                    if !primary_item.is_identity_item() {
+                        break;
+                    }
+                    let properties = primary_item.properties.clone();
+                    // Set the primary item to that of the derived item and copy over the
+                    // transformative properties.
+                    primary_item_id = primary_item.source_item_ids[0];
+                    let primary_item = self.items.get_mut(&primary_item_id).unwrap();
+                    primary_item.replace_transformative_properties_from(&properties)?;
+                }
+
                 item_ids[DecodingItem::COLOR.usize()] = primary_item_id;
 
                 let primary_item = self.items.get(&primary_item_id).unwrap();
@@ -1526,7 +1577,23 @@ impl Decoder {
             self.settings.image_size_limit,
             self.settings.image_dimension_limit,
         )?;
-        self.validate_source_items(item_id, &self.tile_info[decoding_item.usize()])
+        self.validate_source_items(item_id, &self.tile_info[decoding_item.usize()])?;
+        let mut item = self.items.get(&item_id).unwrap();
+        let mut parsed_item_ids = vec![item_id];
+        loop {
+            if !item.is_identity_item() {
+                break;
+            }
+            let sub_item_id = item.source_item_ids[0];
+            if parsed_item_ids.contains(&sub_item_id) {
+                return AvifError::invalid_image_grid("found a cycle in identity derived items");
+            }
+            self.populate_source_item_ids(sub_item_id)?;
+            self.validate_source_items(sub_item_id, &self.tile_info[decoding_item.usize()])?;
+            parsed_item_ids.push(sub_item_id);
+            item = self.items.get(&sub_item_id).unwrap();
+        }
+        Ok(())
     }
 
     fn can_use_single_codec(&self) -> AvifResult<bool> {
@@ -1727,15 +1794,16 @@ impl Decoder {
         decoding_item: DecodingItem,
         tile_index: usize,
     ) -> AvifResult<()> {
-        #[cfg(feature = "android_mediacodec")]
-        let signal_eos = if self.image.image_sequence_track_present {
-            // Never signal EOS for sequences as nth_image can be used to get any frame.
-            false
-        } else {
-            // For non sequence images, signal EOS only if this is the last tile in the
-            // category.
-            tile_index == self.tiles[decoding_item.usize()].len() - 1
-        };
+        let signal_eos =
+            if !cfg!(feature = "android_mediacodec") || self.image.image_sequence_track_present {
+                // signal_eos is used only by Android MediaCodec. Never signal EOS for sequences as
+                // nth_image can be used to get any frame.
+                false
+            } else {
+                // For non sequence images, signal EOS only if this is the last tile in the
+                // category.
+                tile_index == self.tiles[decoding_item.usize()].len() - 1
+            };
         // Split the tiles array into two mutable arrays so that we can validate the
         // properties of tiles with index > 0 with that of the first tile.
         let (tiles_slice1, tiles_slice2) =
@@ -1764,7 +1832,6 @@ impl Decoder {
             &mut tile.image,
             category,
             item,
-            #[cfg(feature = "android_mediacodec")]
             signal_eos,
         );
         if next_image_result.is_err() {
@@ -1909,18 +1976,20 @@ impl Decoder {
             for plane in category.planes() {
                 let plane = plane.as_usize();
                 if let Some(src_plane) = &tile.image.planes[plane] {
-                    dst_image.planes[plane] = Some(match src_plane {
-                        Pixels::Pointer(p) => Pixels::Pointer(*p),
-                        Pixels::Pointer16(p) => Pixels::Pointer16(*p),
+                    dst_image.planes[plane] = match src_plane {
+                        Pixels::Pointer(p) => Some(Pixels::Pointer(*p)),
+                        Pixels::Pointer16(p) => Some(Pixels::Pointer16(*p)),
+                        Pixels::Buffer(b) if b.is_empty() => None,
                         // SAFETY: Bounded lifetime and read-only access.
-                        Pixels::Buffer(b) => Pixels::Pointer(unsafe {
+                        Pixels::Buffer(b) => Some(Pixels::Pointer(unsafe {
                             PointerSlice::create(b.as_ptr() as *mut _, b.len())?
-                        }),
+                        })),
+                        Pixels::Buffer16(b) if b.is_empty() => None,
                         // SAFETY: Bounded lifetime and read-only access.
-                        Pixels::Buffer16(b) => Pixels::Pointer16(unsafe {
+                        Pixels::Buffer16(b) => Some(Pixels::Pointer16(unsafe {
                             PointerSlice::create(b.as_ptr() as *mut _, b.len())?
-                        }),
-                    });
+                        })),
+                    };
                     dst_image.row_bytes[plane] = tile.image.row_bytes[plane];
                 } else {
                     dst_image.planes[plane] = None;
@@ -1938,7 +2007,7 @@ impl Decoder {
         }
         let previous_decoded_tile_count =
             self.tile_info[decoding_item.usize()].decoded_tile_count as usize;
-        let mut payloads = vec![];
+        let mut payloads = Vec::new();
         let mut pending_read = false;
         for tile_index in previous_decoded_tile_count..tile_count {
             let tile = &self.tiles[decoding_item.usize()][tile_index];
@@ -1967,7 +2036,7 @@ impl Decoder {
                 }
                 Err(err) => return Err(err),
             };
-            payloads.push(data.to_vec());
+            payloads.push(data.try_to_vec()?);
         }
         let grid = &mut self.tile_info[decoding_item.usize()].grid;
         // If we are not doing incremental decode, all the cells must have been read.
@@ -2038,6 +2107,12 @@ impl Decoder {
                 .all(|x| x.codec_index == first_tile.codec_index)
     }
 
+    fn can_use_decode_until(&self) -> bool {
+        self.image.image_sequence_track_present
+            && self.source == Source::Tracks
+            && cfg!(feature = "dav1d")
+    }
+
     fn decode_tiles(&mut self, image_index: usize) -> AvifResult<()> {
         let mut decoded_something = false;
         for decoding_item in self.settings.image_content_to_decode.decoding_items() {
@@ -2083,6 +2158,19 @@ impl Decoder {
             return AvifError::no_content();
         }
 
+        let next_image_index = checked_add!(self.image_index, 1)?;
+        if self.can_use_decode_until() {
+            // If decode_until can be used, always prefer that since we cannot conflate calls
+            // between get_last_image and get_next_image.
+            match self.decode_until(next_image_index) {
+                Ok(_) => return Ok(()),
+                Err(AvifError::NotImplemented) => {
+                    // If decode_until is not implemented, fallback to next_image.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
         // Android MediaCodec does not support monochrome gainmaps for HEIC. So when decoding only
         // such Gainmaps on Android, return an error instead of unnecessarily creating the codec.
         #[cfg(feature = "android_mediacodec")]
@@ -2099,7 +2187,6 @@ impl Decoder {
             }
         }
 
-        let next_image_index = checked_add!(self.image_index, 1)?;
         self.create_codecs()?;
         match (
             self.settings.allow_progressive,
@@ -2120,9 +2207,31 @@ impl Decoder {
             // allow_sample_transform is true.
             assert!(self.settings.allow_sample_transform);
 
-            self.tile_info[DecodingItem::COLOR.usize()]
-                .sample_transform
-                .allocate_planes_and_apply(&self.extra_inputs, &mut self.image)?;
+            match self.image.depth {
+                #[cfg(feature = "satofloat")]
+                32 => {
+                    // 32 bits are supported only for Recipe::Float32b, so expect it.
+                    let expected_recipe = SampleTransform::from_float32b_recipe()?;
+                    if self.tile_info[DecodingItem::COLOR.usize()].sample_transform
+                        != expected_recipe
+                    {
+                        // 32 bits are not supported for other recipes.
+                        return AvifError::unsupported_depth();
+                    }
+                    // Decoder::image() cannot return 32-bit float samples.
+                    // Wait for Decoder::image_float() to be called before applying the
+                    // sample transform.
+                }
+                16 => {
+                    self.tile_info[DecodingItem::COLOR.usize()]
+                        .sample_transform
+                        .allocate_planes_and_apply(
+                            &self.extra_inputs.each_ref(),
+                            &mut self.image,
+                        )?;
+                }
+                _ => return AvifError::unsupported_depth(),
+            }
         }
 
         self.image_index = next_image_index;
@@ -2164,6 +2273,15 @@ impl Decoder {
             // Start decoding from the nearest keyframe.
             self.image_index = nearest_keyframe - 1;
         }
+        if self.can_use_decode_until() {
+            match self.decode_until(requested_index) {
+                Ok(_) => return Ok(()),
+                Err(AvifError::NotImplemented) => {
+                    // If decode_until is not implemented, fallback to the next_image loop.
+                }
+                Err(err) => return Err(err),
+            }
+        }
         loop {
             self.next_image()?;
             if requested_index == self.image_index {
@@ -2173,12 +2291,102 @@ impl Decoder {
         Ok(())
     }
 
+    fn decode_until(&mut self, requested_index: i32) -> AvifResult<()> {
+        if self.io.is_none() {
+            return AvifError::io_not_set();
+        }
+        if requested_index < 0 || requested_index >= i32_from_u32(self.image_count)? {
+            return AvifError::no_images_remaining();
+        }
+        self.create_codecs()?;
+        for decoding_item in DecodingItem::ALL_USIZE {
+            self.tile_info[decoding_item].decoded_tile_count = 0;
+        }
+        for decoding_item in self.settings.image_content_to_decode.decoding_items() {
+            if self.tiles[decoding_item.usize()].is_empty() {
+                continue;
+            }
+            let mut payloads = Vec::new();
+            let mut spatial_id: Option<u8> = None;
+            for image_index in (self.image_index + 1)..=requested_index {
+                let tile_index = 0;
+                let tile = &self.tiles[decoding_item.usize()][tile_index];
+                let sample = &tile.input.samples[image_index as usize];
+                if spatial_id.is_none() {
+                    spatial_id = Some(sample.spatial_id);
+                }
+                let item_data_buffer = if sample.item_id == 0 {
+                    &None
+                } else {
+                    &self.items.get(&sample.item_id).unwrap().data_buffer
+                };
+                let io = &mut self.io.unwrap_mut();
+                let data = sample.data(io, item_data_buffer)?;
+                payloads.push(data.to_vec());
+            }
+            if payloads.is_empty() {
+                continue;
+            }
+            let first_tile = &self.tiles[decoding_item.usize()][0];
+            let codec = &mut self.codecs[first_tile.codec_index];
+            codec.get_last_image(
+                &payloads,
+                spatial_id.unwrap(),
+                &mut self.image,
+                decoding_item.category,
+            )?;
+            checked_incr!(self.tile_info[decoding_item.usize()].decoded_tile_count, 1);
+        }
+        self.image_index = requested_index;
+        self.image_timing = self.nth_image_timing(self.image_index as u32)?;
+        Ok(())
+    }
+
     pub fn image(&self) -> Option<&Image> {
         if self.parsing_complete() {
             Some(&self.image)
         } else {
             None
         }
+    }
+
+    #[cfg(feature = "satofloat")]
+    pub fn image_float(&self) -> AvifResult<FloatPlanes> {
+        if !self.parsing_complete() {
+            return AvifError::no_content();
+        }
+        if !self.settings.allow_sample_transform {
+            return AvifError::invalid_argument();
+        }
+        if self.tile_info[DecodingItem::COLOR.usize()].sample_transform
+            != SampleTransform::from_float32b_recipe()?
+        {
+            return AvifError::invalid_argument();
+        }
+        let mut float_planes: FloatPlanes = [const { None }; MAX_PLANE_COUNT];
+        for plane in ALL_PLANES {
+            if !self.extra_inputs[0].has_plane(plane) {
+                continue;
+            }
+            let width = self.extra_inputs[0].width(plane);
+            let height = self.extra_inputs[0].height(plane);
+            let mut float_plane = Vec::with_capacity(width.checked_mul(height).unwrap());
+
+            for y in 0..height as u32 {
+                let sign_exponent_msb_row = self.extra_inputs[0].row(plane, y)?;
+                let exponent_lsb_mantissa_msb_row = self.extra_inputs[1].row16(plane, y)?;
+                let mantissa_lsb_row = self.extra_inputs[2].row16(plane, y)?;
+                for x in 0..width {
+                    let b1 = sign_exponent_msb_row[x] as u32;
+                    let b2 = exponent_lsb_mantissa_msb_row[x] as u32;
+                    let b3 = mantissa_lsb_row[x] as u32;
+                    let bits = (b1 << 24) | (b2 << 12) | b3;
+                    float_plane.push(f32::from_bits(bits));
+                }
+            }
+            float_planes[plane.as_usize()] = Some(float_plane);
+        }
+        Ok(float_planes)
     }
 
     pub fn nth_image_timing(&self, n: u32) -> AvifResult<ImageTiming> {

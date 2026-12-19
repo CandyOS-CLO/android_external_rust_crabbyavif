@@ -336,7 +336,7 @@ fn prefer_hardware_decoder(config: &DecoderConfig) -> bool {
     }
 }
 
-fn get_codec_initializers(config: &DecoderConfig) -> Vec<CodecInitializer> {
+fn get_codec_initializers(config: &DecoderConfig) -> AvifResult<Vec<CodecInitializer>> {
     #[cfg(android_soong)]
     {
         // Use a specific decoder if it is requested.
@@ -344,7 +344,7 @@ fn get_codec_initializers(config: &DecoderConfig) -> Vec<CodecInitializer> {
             rustutils::android::system_properties::read("media.crabbyavif.debug.decoder")
         {
             if !decoder.is_empty() {
-                return vec![CodecInitializer::ByName(decoder)];
+                return try_vec_exact![CodecInitializer::ByName(decoder)];
             }
         }
     }
@@ -370,19 +370,19 @@ fn get_codec_initializers(config: &DecoderConfig) -> Vec<CodecInitializer> {
             // QCOM HEIC decoder is non-pipelined and does not support color conversion;
             // High bit-depth to 8-bit decode requests fall back to the generic HEVC decoder.
             if requires_decoder_conversion {
-                vec![
+                try_vec_exact![
                     CodecInitializer::ByMimeType(mime_type.to_string()),
                     CodecInitializer::ByName(hevc),
                 ]
             } else {
-                vec![
+                try_vec_exact![
                     CodecInitializer::ByName(heic),
                     CodecInitializer::ByMimeType(mime_type.to_string()),
                     CodecInitializer::ByName(hevc),
                 ]
             }
         },
-        (false, CompressionFormat::Heic) => vec![
+        (false, CompressionFormat::Heic) => try_vec_exact![
             CodecInitializer::ByName(hevc),
             CodecInitializer::ByMimeType(mime_type.to_string()),
         ],
@@ -390,12 +390,12 @@ fn get_codec_initializers(config: &DecoderConfig) -> Vec<CodecInitializer> {
             // QCOM AVIF decoder is non-pipelined and does not support color conversion;
             // High bit-depth to 8-bit decode requests fall back to generic AV1 decoders.
             if requires_decoder_conversion {
-                vec![
+                try_vec_exact![
                     CodecInitializer::ByMimeType(mime_type.to_string()),
                     CodecInitializer::ByName(dav1d),
                 ]
             } else {
-                vec![
+                try_vec_exact![
                     CodecInitializer::ByName(avif),
                     CodecInitializer::ByMimeType(mime_type.to_string()),
                     CodecInitializer::ByName(dav1d),
@@ -404,12 +404,12 @@ fn get_codec_initializers(config: &DecoderConfig) -> Vec<CodecInitializer> {
         },
         (false, CompressionFormat::Avif) => {
             if requires_decoder_conversion {
-                vec![
+                try_vec_exact![
                     CodecInitializer::ByName(dav1d),
                     CodecInitializer::ByMimeType(mime_type.to_string()),
                 ]
             } else {
-                vec![
+                try_vec_exact![
                     CodecInitializer::ByName(avif),
                     CodecInitializer::ByName(dav1d),
                     CodecInitializer::ByMimeType(mime_type.to_string()),
@@ -525,7 +525,7 @@ impl MediaCodec {
                 AMEDIAFORMAT_KEY_MAX_INPUT_SIZE,
                 i32_from_usize(config.max_input_size)?,
             );
-            let codec_specific_data = config.codec_config.raw_data();
+            let codec_specific_data = config.codec_config.raw_data()?;
             if !codec_specific_data.is_empty() {
                 AMediaFormat_setBuffer(
                     format,
@@ -1362,7 +1362,7 @@ impl Decoder for MediaCodec {
     }
 
     fn initialize(&mut self, config: &DecoderConfig) -> AvifResult<()> {
-        self.codec_initializers = get_codec_initializers(config);
+        self.codec_initializers = get_codec_initializers(config)?;
         self.config = Some(config.clone());
         // Actual codec initialization will be performed in get_next_image since we may try
         // multiple codecs.
@@ -1412,6 +1412,16 @@ impl Decoder for MediaCodec {
         }
         AvifError::unknown_error("all the codecs failed to extract an image")
     }
+
+    fn get_last_image(
+        &mut self,
+        _payloads: &[Vec<u8>],
+        _spatial_id: u8,
+        _image: &mut Image,
+        _category: Category,
+    ) -> AvifResult<()> {
+        AvifError::not_implemented()
+    }
 }
 
 impl MediaCodec {
@@ -1435,9 +1445,9 @@ impl MediaCodec {
             let nal_unit_range = nal_length_size..nal_unit_end;
             check_slice_range(payload_slice.len(), &nal_unit_range)?;
             // Start code.
-            hevc_payload.extend_from_slice(&[0, 0, 0, 1]);
+            hevc_payload.try_extend_from_slice(&[0, 0, 0, 1])?;
             // NAL Unit.
-            hevc_payload.extend_from_slice(&payload_slice[nal_unit_range]);
+            hevc_payload.try_extend_from_slice(&payload_slice[nal_unit_range])?;
             offset = checked_add!(offset, nal_unit_end)?;
         }
         Ok(Some(hevc_payload))

@@ -16,6 +16,7 @@ use crate::decoder::track::*;
 use crate::decoder::CompressionFormat;
 use crate::decoder::Extent;
 use crate::decoder::GenericIO;
+use crate::decoder::Strictness;
 use crate::gainmap::GainMapMetadata;
 use crate::image::YuvRange;
 use crate::image::MAX_PLANE_COUNT;
@@ -382,9 +383,9 @@ impl CodecConfiguration {
     }
 
     #[cfg(feature = "android_mediacodec")]
-    pub(crate) fn raw_data(&self) -> Vec<u8> {
+    pub(crate) fn raw_data(&self) -> AvifResult<Vec<u8>> {
         match self {
-            Self::Av1(config) => config.raw_data.clone(),
+            Self::Av1(config) => config.raw_data.try_clone(),
             #[cfg(feature = "avm")]
             Self::Av2(config) => unreachable!(),
             Self::Hevc(config) => {
@@ -395,11 +396,11 @@ impl CodecConfiguration {
                 let mut data: Vec<u8> = Vec::new();
                 for nal_unit in [&config.vps, &config.sps, &config.pps] {
                     // Start code.
-                    data.extend_from_slice(&[0, 0, 0, 1]);
+                    data.try_extend_from_slice(&[0, 0, 0, 1])?;
                     // Data.
-                    data.extend_from_slice(&nal_unit[..]);
+                    data.try_extend_from_slice(&nal_unit[..])?;
                 }
-                data
+                Ok(data)
             }
             #[cfg(feature = "jpegxl")]
             Self::JpegXl(_) => unreachable!(),
@@ -679,7 +680,7 @@ fn parse_iloc(stream: &mut IStream) -> AvifResult<ItemLocationBox> {
             stream.skip_bits(4)?;
             0
         },
-        items: vec![],
+        items: Vec::new(),
     };
 
     // Section 8.11.3.3 of ISO/IEC 14496-12.
@@ -808,8 +809,9 @@ fn parse_pixi(stream: &mut IStream) -> AvifResult<ItemProperty> {
             pixi.planes[i].channel_idc = Some(ChannelIdc::from(stream.read_bits(3)?)); // unsigned int(3) channel_idc;
             stream.skip_bits(1)?; // unsigned int(1) reserved = 0;
             let component_format = stream.read_bits(2)?; // unsigned int(2) component_format;
-            if component_format != 0 {
-                // Only unsigned integer samples are supported. Float and complex types are not.
+            if component_format != 0 && (!cfg!(feature = "satofloat") || component_format != 3) {
+                // Only unsigned integer samples are supported (and floating point samples if the
+                // "satofloat" feature is enabled). Signed integer and complex samples are not.
                 return AvifError::not_implemented();
             }
 
@@ -1086,6 +1088,9 @@ fn parse_hvcC(stream: &mut IStream) -> AvifResult<ItemProperty> {
         for _j in 0..num_nalus {
             // unsigned int(16) nalUnitLength;
             let nal_unit_length = stream.read_u16()?;
+            if nal_unit_length == 0 {
+                continue;
+            }
             let nal_unit = stream.get_slice(nal_unit_length as usize)?;
             let nal_unit_type = (nal_unit[0] >> 1) & 0x3f;
             match nal_unit_type {
@@ -1501,25 +1506,26 @@ fn parse_iref(stream: &mut IStream) -> AvifResult<Vec<ItemReference>> {
     }
     while stream.has_bytes_left()? {
         let header = parse_header(stream, /*top_level=*/ false)?;
+        let mut sub_stream = stream.sub_stream(&header.size)?;
         let from_item_id: u32 = if version == 0 {
             // unsigned int(16) from_item_ID;
-            stream.read_u16()? as u32
+            sub_stream.read_u16()? as u32
         } else {
             // unsigned int(32) from_item_ID;
-            stream.read_u32()?
+            sub_stream.read_u32()?
         };
         if from_item_id == 0 {
             return AvifError::bmff_parse_failed("invalid from_item_id (0) in iref");
         }
         // unsigned int(16) reference_count;
-        let reference_count = stream.read_u16()?;
+        let reference_count = sub_stream.read_u16()?;
         for index in 0..reference_count {
             let to_item_id: u32 = if version == 0 {
                 // unsigned int(16) to_item_ID;
-                stream.read_u16()? as u32
+                sub_stream.read_u16()? as u32
             } else {
                 // unsigned int(32) to_item_ID;
-                stream.read_u32()?
+                sub_stream.read_u32()?
             };
             if to_item_id == 0 {
                 return AvifError::bmff_parse_failed("invalid to_item_id (0) in iref");
@@ -1549,13 +1555,17 @@ fn parse_grpl(stream: &mut IStream) -> AvifResult<Vec<EntityGroup>> {
     let mut grpl: Vec<EntityGroup> = Vec::new();
     while stream.has_bytes_left()? {
         let header = parse_header(stream, /*top_level=*/ false)?;
-        let (_version, _flags) = stream.read_version_and_flags()?;
+        // Section 8.15.3.2 of ISO/IEC 14496-12 lets the grouping type define further fields
+        // after the entity_id array, for example 'pymd' in ISO/IEC 23008-12, so the box can
+        // carry bytes past the ones parsed here.
+        let mut sub_stream = stream.sub_stream(&header.size)?;
+        let (_version, _flags) = sub_stream.read_version_and_flags()?;
         // unsigned int(32) group_id;
-        stream.skip_u32()?;
-        let num_entities_in_group = stream.read_u32()?;
+        sub_stream.skip_u32()?;
+        let num_entities_in_group = sub_stream.read_u32()?;
         let mut entity_ids: Vec<u32> = create_vec_exact(usize_from_u32(num_entities_in_group)?)?;
         for _ in 0..num_entities_in_group {
-            let entity_id = stream.read_u32()?;
+            let entity_id = sub_stream.read_u32()?;
             entity_ids.push(entity_id);
         }
         grpl.push(EntityGroup {
@@ -2157,7 +2167,7 @@ fn parse_moov(stream: &mut IStream) -> AvifResult<Vec<Track>> {
     Ok(tracks)
 }
 
-pub(crate) fn parse(io: &mut GenericIO) -> AvifResult<AvifBoxes> {
+pub(crate) fn parse(io: &mut GenericIO, strictness: &Strictness) -> AvifResult<AvifBoxes> {
     let mut ftyp: Option<FileTypeBox> = None;
     let mut meta: Option<MetaBox> = None;
     let mut seen_mini = false;
@@ -2252,7 +2262,9 @@ pub(crate) fn parse(io: &mut GenericIO) -> AvifResult<AvifBoxes> {
         return AvifError::invalid_ftyp();
     }
     if (ftyp.needs_meta() && meta.is_none())
-        || (ftyp.needs_moov() && tracks.is_none())
+        || (ftyp.needs_moov()
+            && tracks.is_none()
+            && (strictness.hevc_brand_requires_moov() || !ftyp.needs_meta() || meta.is_none()))
         || (ftyp.needs_mini() && !seen_mini)
     {
         return AvifError::truncated_data();

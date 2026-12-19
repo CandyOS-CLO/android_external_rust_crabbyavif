@@ -130,26 +130,27 @@ pub(crate) fn write_tmap(metadata: &GainMapMetadata) -> AvifResult<Vec<u8>> {
 
 impl Encoder {
     pub(crate) fn write_avif_ftyp(&self, stream: &mut OStream) -> AvifResult<()> {
-        let mut compatible_brands = vec![
+        let mut compatible_brands = Vec::new();
+        compatible_brands.try_extend_from_slice(&[
             String::from("avif"),
             String::from("mif1"),
             String::from("miaf"),
-        ];
+        ])?;
         // TODO: check if avio brand is necessary.
         if self.is_sequence() {
-            compatible_brands.extend_from_slice(&[
+            compatible_brands.try_extend_from_slice(&[
                 String::from("avis"),
                 String::from("msf1"),
                 String::from("iso8"),
-            ]);
+            ])?;
         }
         if self.items.iter().any(|x| x.is_tmap()) {
-            compatible_brands.push(String::from("tmap"));
+            compatible_brands.try_push(String::from("tmap"))?;
         }
         match self.image_metadata.depth {
             8 | 10 => match self.image_metadata.yuv_format {
-                PixelFormat::Yuv420 => compatible_brands.push(String::from("MA1B")),
-                PixelFormat::Yuv444 => compatible_brands.push(String::from("MA1A")),
+                PixelFormat::Yuv420 => compatible_brands.try_push(String::from("MA1B"))?,
+                PixelFormat::Yuv444 => compatible_brands.try_push(String::from("MA1A"))?,
                 _ => {}
             },
             _ => {}
@@ -174,25 +175,26 @@ impl Encoder {
     #[cfg(feature = "avm")]
     pub(crate) fn write_avif2_ftyp(&self, stream: &mut OStream) -> AvifResult<()> {
         // TODO: b/437292541 - Adapt once AVIF2 is finalized.
-        let mut compatible_brands = vec![
+        let mut compatible_brands = vec![];
+        compatible_brands.try_extend_from_slice(&[
             String::from("av2f"),
             String::from("mif1"),
             String::from("miaf"),
-        ];
+        ])?;
         if self.is_sequence() {
-            compatible_brands.extend_from_slice(&[
+            compatible_brands.try_extend_from_slice(&[
                 String::from("av2s"),
                 String::from("msf1"),
                 String::from("iso8"),
-            ]);
+            ])?;
         }
         if self.items.iter().any(|x| x.is_tmap()) {
-            compatible_brands.push(String::from("tmap"));
+            compatible_brands.try_push(String::from("tmap"))?;
         }
         match self.image_metadata.depth {
             8 | 10 => match self.image_metadata.yuv_format {
-                PixelFormat::Yuv420 => compatible_brands.push(String::from("MA1B")),
-                PixelFormat::Yuv444 => compatible_brands.push(String::from("MA1A")),
+                PixelFormat::Yuv420 => compatible_brands.try_push(String::from("MA1B"))?,
+                PixelFormat::Yuv444 => compatible_brands.try_push(String::from("MA1A"))?,
                 _ => {}
             },
             _ => {}
@@ -288,7 +290,7 @@ impl Encoder {
                     // unsigned int(offset_size*8) extent_offset;
                     stream.write_u32(0)?;
                     // unsigned int(length_size*8) extent_length;
-                    stream.write_u32(u32_from_usize(item.samples[i].data.len())?)?;
+                    stream.write_u32(u32_from_usize(item.samples[i].sample_data().len())?)?;
                 }
             } else {
                 // unsigned int(16) extent_count;
@@ -299,7 +301,7 @@ impl Encoder {
                 let extent_length = if item.samples.is_empty() {
                     u32_from_usize(item.metadata_payload.len())?
                 } else {
-                    u32_from_usize(item.samples[0].data.len())?
+                    u32_from_usize(item.samples[0].sample_data().len())?
                 };
                 // unsigned int(length_size*8) extent_length;
                 stream.write_u32(extent_length)?;
@@ -418,9 +420,11 @@ impl Encoder {
         stream.start_box("iprp")?;
         // ipco
         stream.start_box("ipco")?;
+        #[allow(unused_mut)] // Warning when "satofloat" is disabled.
+        let mut must_write_extended_pixi = self.settings.must_write_extended_pixi();
         let mut property_streams = Vec::new();
         for item in &mut self.items {
-            let mut bit_depth_extension_metadata;
+            let mut tmp_metadata;
             let item_metadata = if item.is_tmap() {
                 &self.alt_image_metadata
             } else if item.category == Category::Gainmap {
@@ -431,21 +435,56 @@ impl Encoder {
                     Recipe::None => &self.image_metadata,
                     Recipe::BitDepthExtension8b8b => {
                         if item.is_sato() {
+                            // Sample Transform derived image item.
+                            assert_eq!(self.image_metadata.depth, 16);
                             &self.image_metadata
                         } else {
-                            bit_depth_extension_metadata = self.image_metadata.shallow_clone();
-                            bit_depth_extension_metadata.depth = 8;
-                            &bit_depth_extension_metadata
+                            // Primary item (most significant bits) or hidden image item (least
+                            // significant bits).
+                            tmp_metadata = self.image_metadata.shallow_clone();
+                            tmp_metadata.depth = 8;
+                            &tmp_metadata
                         }
                     }
-                    Recipe::BitDepthExtension12b4b => {
+                    Recipe::BitDepthExtension12b4b | Recipe::BitDepthExtension12b8bOverlap4b => {
                         if item.is_sato() {
+                            // Sample Transform derived image item.
+                            assert_eq!(self.image_metadata.depth, 16);
                             &self.image_metadata
+                        } else if item.is_sato_least_significant_input {
+                            // Hidden image item (least significant bits).
+                            tmp_metadata = self.image_metadata.shallow_clone();
+                            tmp_metadata.depth = 8;
+                            &tmp_metadata
                         } else {
-                            bit_depth_extension_metadata = self.image_metadata.shallow_clone();
-                            bit_depth_extension_metadata.depth =
-                                if item.is_sato_least_significant_input { 8 } else { 12 };
-                            &bit_depth_extension_metadata
+                            // Primary item (most significant bits).
+                            tmp_metadata = self.image_metadata.shallow_clone();
+                            tmp_metadata.depth = 12;
+                            &tmp_metadata
+                        }
+                    }
+                    #[cfg(feature = "satofloat")]
+                    Recipe::Float32b => {
+                        if item.is_sato() {
+                            // Sample Transform derived image item.
+                            tmp_metadata = self.image_metadata.try_deep_clone()?; // Keep ICC.
+                            tmp_metadata.depth = 32;
+                            must_write_extended_pixi = true; // To signal floating point format.
+                            &tmp_metadata
+                        } else if item.hidden_image {
+                            // Any of the two hidden image items (containing 1 lsb of exponent plus
+                            // 11 bits of mantissa, or 12 bits of mantissa).
+                            tmp_metadata = self.image_metadata.shallow_clone();
+                            tmp_metadata.depth = 12;
+                            &tmp_metadata
+                        } else {
+                            // Primary image item (containing the sign bit and 7 msb of exponent).
+                            // This should be signaled as signed 8-bit integer samples through the
+                            // extended 'pixi' property. However displaying 7 bits of exponent makes
+                            // little sense as a primary image item anyway, so keep them unsigned
+                            // and use a regular 'pixi' for maximum compatibility.
+                            assert_eq!(self.image_metadata.depth, 8);
+                            &self.image_metadata
                         }
                     }
                 }
@@ -454,7 +493,7 @@ impl Encoder {
                 &self.image_metadata,
                 item_metadata,
                 &mut property_streams,
-                self.settings.must_write_extended_pixi(),
+                must_write_extended_pixi,
                 self.settings.codec_supports_native_alpha_channel(),
             )?;
         }
@@ -688,11 +727,11 @@ impl Encoder {
                     if item.samples.len() > 1 {
                         // If there is more than 1 sample, then we do not de-duplicate the chunks.
                         for sample in &item.samples {
-                            stream.write_slice(&sample.data)?;
+                            stream.write_slice(sample.sample_data())?;
                         }
                     } else {
-                        chunk_offset =
-                            stream.write_slice_dedupe(mdat_start_offset, &item.samples[0].data)?;
+                        chunk_offset = stream
+                            .write_slice_dedupe(mdat_start_offset, item.samples[0].sample_data())?;
                     }
                 } else if !item.metadata_payload.is_empty() {
                     chunk_offset =
@@ -728,7 +767,7 @@ impl Encoder {
                     }
 
                     let chunk_offset = stream.offset();
-                    stream.write_slice(&item.samples[layer_index].data)?;
+                    stream.write_slice(item.samples[layer_index].sample_data())?;
                     stream.write_u32_at_offset(
                         u32_from_usize(chunk_offset)?,
                         item.mdat_offset_locations[layer_index],

@@ -33,7 +33,7 @@ pub struct Item {
     pub extents: Vec<Extent>,
     pub thumbnail_for_id: u32,
     pub aux_for_id: u32,
-    pub desc_for_id: u32,
+    pub desc_for_id: Vec<u32>,
     pub dimg_for_id: u32,
     pub dimg_index: u32,
     pub prem_by_id: u32,
@@ -83,6 +83,7 @@ impl Item {
                     // Decoder::prepare_sample() will merge the extents the same way but only for
                     // image items. It may be necessary here for Exif/XMP metadata for example.
                     let mut data_buffer: Vec<u8> = create_vec_exact(self.size)?;
+                    assert_eq!(self.size, self.extents.iter().map(|e| e.size).sum());
                     for extent in &self.extents {
                         data_buffer.extend_from_slice(io.read_exact(extent.offset, extent.size)?);
                     }
@@ -403,9 +404,14 @@ impl Item {
         self.item_type == "sato"
     }
 
+    pub(crate) fn is_identity_item(&self) -> bool {
+        self.item_type == "iden"
+    }
+
     pub(crate) fn is_derived_image_item(&self) -> bool {
         self.is_grid_item()
             || self.is_overlay_item()
+            || self.is_identity_item()
             || self.is_tone_mapped_item()
             || self.is_sample_transform_item()
     }
@@ -417,19 +423,17 @@ impl Item {
     pub(crate) fn should_skip(&self) -> bool {
         // The item has no payload in idat or mdat. It cannot be a coded image item, a
         // non-identity derived image item, or Exif/XMP metadata.
-        self.size == 0
+        (!self.is_identity_item() && self.size == 0)
             // An essential property isn't supported by libavif. Ignore the whole item.
             || self.has_unsupported_essential_property
             // Probably Exif/XMP or some other data.
             || !self.is_image_item()
-            // libavif does not support thumbnails.
-            || self.thumbnail_for_id != 0
     }
 
     fn is_metadata(&self, item_type: &str, color_id: Option<u32>) -> bool {
         self.size != 0
             && !self.has_unsupported_essential_property
-            && (color_id.is_none() || self.desc_for_id == color_id.unwrap())
+            && (color_id.is_none() || self.desc_for_id.contains(&color_id.unwrap()))
             && self.item_type == *item_type
     }
 
@@ -490,6 +494,32 @@ impl Item {
             offset: min_offset,
             size: usize_from_u64(checked_sub!(max_offset, min_offset)?)?,
         })
+    }
+
+    pub(crate) fn replace_transformative_properties_from(
+        &mut self,
+        properties: &[ItemProperty],
+    ) -> AvifResult<()> {
+        // Clear existing transformative properties.
+        self.properties.retain(|p| {
+            !matches!(
+                p,
+                ItemProperty::ImageRotation(_)
+                    | ItemProperty::ImageMirror(_)
+                    | ItemProperty::CleanAperture(_)
+            )
+        });
+        // Copy new ones (if any).
+        if let Some(irot) = find_property!(properties, ImageRotation) {
+            self.properties.push(ItemProperty::ImageRotation(*irot));
+        }
+        if let Some(imir) = find_property!(properties, ImageMirror) {
+            self.properties.push(ItemProperty::ImageMirror(*imir));
+        }
+        if let Some(clap) = find_property!(properties, CleanAperture) {
+            self.properties.push(ItemProperty::CleanAperture(*clap));
+        }
+        Ok(())
     }
 }
 
@@ -592,7 +622,10 @@ fn insert_item_if_not_exists(id: u32, items: &mut Items) {
     );
 }
 
-pub(crate) fn construct_items(meta: &MetaBox) -> AvifResult<Items> {
+pub(crate) fn construct_items(
+    meta: &MetaBox,
+    multiple_iloc_entries_for_same_item_disallowed: bool,
+) -> AvifResult<Items> {
     let mut items: Items = BTreeMap::new();
     for iinf in &meta.iinf {
         items.insert(
@@ -608,12 +641,33 @@ pub(crate) fn construct_items(meta: &MetaBox) -> AvifResult<Items> {
     for iloc in &meta.iloc.items {
         insert_item_if_not_exists(iloc.item_id, &mut items);
         let item = items.get_mut(&iloc.item_id).unwrap();
-        if !item.extents.is_empty() {
+
+        if !item.extents.is_empty() && multiple_iloc_entries_for_same_item_disallowed {
             return AvifError::bmff_parse_failed("item already has extents");
         }
+
         if iloc.construction_method == 1 {
-            item.idat.clone_from(&meta.idat);
+            if item.extents.is_empty() {
+                item.idat.clone_from(&meta.idat);
+            } else {
+                // This is not the first iloc entry for this item. Make sure that the earlier
+                // entry's extent is also from idat.
+                if item.idat.is_empty() {
+                    return AvifError::bmff_parse_failed(
+                        "multiple iloc entries with different construction_method is not supported",
+                    );
+                }
+            }
+        } else if !item.extents.is_empty() {
+            // This is not the first iloc entry for this item. Make sure that the earlier entry's
+            // extent is also not from idat.
+            if !item.idat.is_empty() {
+                return AvifError::bmff_parse_failed(
+                    "multiple iloc entries with different construction_method is not supported",
+                );
+            }
         }
+
         for extent in &iloc.extents {
             item.extents.push(Extent {
                 offset: checked_add!(iloc.base_offset, extent.offset)?,
@@ -684,7 +738,7 @@ pub(crate) fn construct_items(meta: &MetaBox) -> AvifResult<Items> {
         match reference.reference_type.as_str() {
             "thmb" => item.thumbnail_for_id = reference.to_item_id,
             "auxl" => item.aux_for_id = reference.to_item_id,
-            "cdsc" => item.desc_for_id = reference.to_item_id,
+            "cdsc" => item.desc_for_id.push(reference.to_item_id),
             "prem" => item.prem_by_id = reference.to_item_id,
             "dimg" => {
                 // derived images refer in the opposite direction.

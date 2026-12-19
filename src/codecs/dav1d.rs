@@ -23,6 +23,7 @@ use crate::decoder::item::Item;
 use crate::decoder::GridImageHelper;
 use crate::image::Image;
 use crate::image::YuvRange;
+use crate::internal_utils::u32_from_usize;
 use crate::utils::pixels::*;
 use crate::*;
 
@@ -36,15 +37,6 @@ pub struct Dav1d {
     context: Option<*mut Dav1dContext>,
     picture: Option<Dav1dPictureWrapper>,
     config: Option<DecoderConfig>,
-}
-
-/// # Safety
-/// C-callback function that does not perform any unsafe operations.
-unsafe extern "C" fn avif_dav1d_free_callback(
-    _buf: *const u8,
-    _cookie: *mut ::std::os::raw::c_void,
-) {
-    // Do nothing. The buffers are owned by the decoder.
 }
 
 // See https://code.videolan.org/videolan/dav1d/-/blob/9849ede1304da1443cfb4a86f197765081034205/include/dav1d/common.h#L55-59
@@ -114,19 +106,18 @@ impl Dav1dDataWrapper {
     }
 
     fn wrap(&mut self, payload: &[u8]) -> AvifResult<()> {
-        // # Safety: Calling a C function with valid parameters.
-        match unsafe {
-            dav1d_data_wrap(
-                self.mut_ptr(),
-                payload.as_ptr(),
-                payload.len(),
-                Some(avif_dav1d_free_callback),
-                /*cookie=*/ std::ptr::null_mut(),
-            )
-        } {
-            0 => Ok(()),
-            res => AvifError::unknown_error(format!("dav1d_data_wrap returned {res}")),
+        let data = unsafe { dav1d_data_create((&mut self.data) as *mut _, payload.len() as _) };
+        if data.is_null() {
+            return Err(AvifError::UnknownError(
+                "dav1d_data_create returned nullptr".into(),
+            ));
         }
+        // # Safety: data was allocated in the successful call to dav1d_data_create and is
+        // guaranteed to be large enough to hold payload.len() bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), data, payload.len());
+        }
+        Ok(())
     }
 }
 
@@ -199,6 +190,7 @@ impl Dav1d {
         dav1d_picture: &Dav1dPicture,
         image: &mut Image,
         category: Category,
+        overwrite_alpha_plane_yuv_range: bool,
     ) -> AvifResult<()> {
         match category {
             Category::Alpha => {
@@ -221,10 +213,12 @@ impl Dav1d {
                     image.height,
                     image.row_bytes[3],
                 )?);
-                // # Safety: seq_hdr is popualated by dav1d and is guaranteed to be valid.
-                let seq_hdr = unsafe { &(*dav1d_picture.seq_hdr) };
-                image.yuv_range =
-                    if seq_hdr.color_range == 0 { YuvRange::Limited } else { YuvRange::Full };
+                if overwrite_alpha_plane_yuv_range {
+                    // # Safety: seq_hdr is populated by dav1d and is guaranteed to be valid.
+                    let seq_hdr = unsafe { &(*dav1d_picture.seq_hdr) };
+                    image.yuv_range =
+                        if seq_hdr.color_range == 0 { YuvRange::Limited } else { YuvRange::Full };
+                }
             }
             _ => {
                 image.width = dav1d_picture.p.w as u32;
@@ -254,7 +248,7 @@ impl Dav1d {
                     image.planes[plane] = Some(Pixels::from_raw_pointer(
                         dav1d_picture.data[plane] as *mut u8,
                         image.depth as u32,
-                        image.height,
+                        u32_from_usize(image.height(plane.into()))?,
                         image.row_bytes[plane],
                     )?);
                 }
@@ -300,7 +294,12 @@ impl Dav1d {
                 return AvifError::unknown_error(format!("dav1d_get_picture returned {res}"));
             } else if res == 0 && picture.use_layer(spatial_id) {
                 let mut cell_image = Image::default();
-                self.picture_to_image(picture.get(), &mut cell_image, grid_image_helper.category)?;
+                self.picture_to_image(
+                    picture.get(),
+                    &mut cell_image,
+                    grid_image_helper.category,
+                    true,
+                )?;
                 grid_image_helper.copy_from_cell_image(&mut cell_image)?;
                 retries = 0;
             } else {
@@ -357,6 +356,7 @@ impl Decoder for Dav1d {
         image: &mut Image,
         category: Category,
         _item: Option<&Item>,
+        _signal_eos: bool,
     ) -> AvifResult<()> {
         if self.context.is_none() {
             self.initialize_impl(true)?;
@@ -397,7 +397,7 @@ impl Decoder for Dav1d {
         } else {
             return AvifError::unknown_error("");
         }
-        self.picture_to_image(self.picture.unwrap_ref().get(), image, category)?;
+        self.picture_to_image(self.picture.unwrap_ref().get(), image, category, true)?;
         Ok(())
     }
 
@@ -412,6 +412,70 @@ impl Decoder for Dav1d {
             self.drop_impl();
         }
         res
+    }
+
+    fn get_last_image(
+        &mut self,
+        payloads: &[Vec<u8>],
+        spatial_id: u8,
+        image: &mut Image,
+        category: Category,
+    ) -> AvifResult<()> {
+        if self.context.is_none() {
+            self.initialize_impl(false)?;
+        }
+        let mut res;
+        let context = self.context.unwrap();
+        let mut payloads_iter = payloads.iter().peekable();
+        let mut data = Dav1dDataWrapper::default();
+        let max_retries = 500;
+        let mut retries = 0;
+        let mut got_picture_count = 0;
+        let next_picture: Option<Dav1dPictureWrapper>;
+        loop {
+            if !data.has_data() && payloads_iter.peek().is_some() {
+                data.wrap(payloads_iter.next().unwrap())?;
+            }
+            if data.has_data() {
+                // # Safety: Calling a C function with valid parameters.
+                res = unsafe { dav1d_send_data(context, data.mut_ptr()) };
+                if res != 0 && res != DAV1D_EAGAIN {
+                    return AvifError::unknown_error(format!("dav1d_send_data returned {res}"));
+                }
+            }
+            let mut picture = Dav1dPictureWrapper::default();
+            // # Safety: Calling a C function with valid parameters.
+            res = unsafe { dav1d_get_picture(context, picture.mut_ptr()) };
+            if res != 0 && res != DAV1D_EAGAIN {
+                return AvifError::unknown_error(format!("dav1d_get_picture returned {res}"));
+            } else if res == 0 && picture.use_layer(spatial_id) {
+                got_picture_count += 1;
+                retries = 0;
+                if got_picture_count == payloads.len() {
+                    next_picture = Some(picture);
+                    break;
+                }
+            } else {
+                retries += 1;
+                if retries > max_retries {
+                    return AvifError::unknown_error(format!(
+                        "dav1d_get_picture never returned a frame after {max_retries} calls"
+                    ));
+                }
+            }
+        }
+        self.flush()?;
+        if next_picture.is_some() {
+            self.picture = next_picture;
+        } else if category == Category::Alpha && self.picture.is_some() {
+            // Special case for alpha, re-use last frame.
+        } else {
+            return AvifError::unknown_error("");
+        }
+        // In this case, the source image from the caller is used for both color and alpha planes,
+        // so do not overwrite the yuv_range field when processing the alpha plane.
+        self.picture_to_image(self.picture.unwrap_ref().get(), image, category, false)?;
+        Ok(())
     }
 }
 
